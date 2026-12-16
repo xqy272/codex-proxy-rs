@@ -19,6 +19,8 @@ WITH RECURSIVE sample AS MATERIALIZED (
     FROM model_request_observations
     WHERE started_at >= :'sample_from'::timestamptz AND started_at < :'sample_until'::timestamptz
       AND requested_model_id = :'model' AND client_transport = 'websocket'
+      AND user_agent IS DISTINCT FROM 'cpr-cache-study/1.0'
+      AND NOT starts_with(coalesce(user_agent, ''), 'cpr-cache-study/2.0')
       AND request_kind IS DISTINCT FROM 'prewarm'
       AND (provider_kind = 'openai' OR error_kind = 'continuation_recovery_required')
 ), candidates AS (
@@ -63,7 +65,8 @@ WITH RECURSIVE sample AS MATERIALIZED (
     FROM chain c JOIN chain direct ON direct.recovery = c.recovery AND direct.depth = 1
     WHERE NOT c.incremental
 ), evidence AS (
-    SELECT ids.id, events.body, events.selection, events.incoming,
+    SELECT ids.id, events.body, events.selection, events.incoming, r.attempt_count,
+           first_attempt.chosen, first_attempt.failure,
            CASE WHEN extra -> 'attemptIndex' = to_jsonb(r.attempt_count)
                      AND extra -> 'outboundCount' = '1'::jsonb
                      AND extra #> '{outbound,items}' = events.body #> '{input,items}'
@@ -82,10 +85,33 @@ WITH RECURSIVE sample AS MATERIALIZED (
         WHERE e -> 'attemptIndex' = to_jsonb(r.attempt_count)
         HAVING count(*) FILTER (WHERE e ->> 'stage' = 'provider.request.outbound') = 1
     ) events
+    -- 首次选号解释调度，最终出站解释缓存。两者可能属于不同尝试
+    CROSS JOIN LATERAL (
+        SELECT (jsonb_agg(e -> 'data' ORDER BY ord DESC)
+                FILTER (WHERE e ->> 'stage' = 'account.selection')) -> 0 AS chosen,
+               (jsonb_agg(e -> 'data' ORDER BY ord DESC)
+                FILTER (WHERE e ->> 'stage' = 'attempt.failed')) -> 0 AS failure
+        FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.diagnostic_trace_json -> 'events') = 'array'
+                                 THEN r.diagnostic_trace_json -> 'events' ELSE '[]'::jsonb END)
+             WITH ORDINALITY AS event(e,ord)
+        WHERE e -> 'attemptIndex' = '1'::jsonb
+    ) first_attempt
     WHERE events.body #> '{fields,previous_response_id}' = 'null'::jsonb
       AND events.body -> 'truncated' IS DISTINCT FROM 'true'::jsonb
 )
 SELECT l.relation, f.reason, r.upstream_transport, p.account <> r.account AS switched,
+       re.attempt_count AS attempts,
+       re.chosen ->> 'candidateCount' AS first_pool,
+       re.selection ->> 'candidateCount' AS final_pool,
+       (re.chosen ->> 'selectedAccountId') = r.account AS first_picked_final,
+       (re.chosen ->> 'selectedAccountId') = p.account AS first_picked_prior,
+       re.failure ->> 'sendState' AS first_send_state,
+       re.failure #>> '{diagnostic,code}' AS first_failure_code,
+       initial.item IS NOT NULL AS first_prior_observed,
+       initial.item ->> 'weight' AS first_prior_weight,
+       initial.item ->> 'blocker' AS first_prior_blocker,
+       initial.item ->> 'inFlight' AS first_prior_in_flight,
+       initial.item ->> 'smartScore' AS first_prior_score,
        b.upstream_transport AS base_transport,
        b.upstream_model_id = r.upstream_model_id AS same_model,
        (be.body #>> '{fields,prompt_cache_key,sha256}') =
@@ -97,6 +123,9 @@ SELECT l.relation, f.reason, r.upstream_transport, p.account <> r.account AS swi
        nullif(be.body -> 'correlation', 'null') = nullif(re.body -> 'correlation', 'null') AS same_headers,
        re.incoming #>> '{input,fingerprint,sha256}' <> re.body #>> '{input,fingerprint,sha256}' AS rewritten,
        b.input_tokens AS base_tokens, p.input_tokens AS last_tokens,
+       r.cached_input_tokens AS cached_tokens,
+       round(100.0*r.cached_input_tokens/nullif(b.input_tokens,0),2) AS cached_vs_base_pct,
+       legacy.blocks_checked, legacy.blocks_equal,
        r.input_tokens - b.input_tokens AS growth_tokens,
        bounds.confirmed_items, bounds.first_different_end,
        prior.item IS NOT NULL AS prior_observed,
@@ -118,6 +147,14 @@ JOIN sample f ON f.id = l.failure
 JOIN sample p ON p.id = x.parent_id JOIN sample b ON b.id = x.base_id
 JOIN evidence be ON be.id = b.id JOIN evidence re ON re.id = r.id
 CROSS JOIN LATERAL (
+    SELECT count(*) AS blocks_checked, bool_and(bh ->> 'sha256' = rh ->> 'sha256') AS blocks_equal
+    FROM jsonb_array_elements(be.body #> '{input,blockHashes}') WITH ORDINALITY AS base(bh,ord)
+    JOIN jsonb_array_elements(re.body #> '{input,blockHashes}') WITH ORDINALITY AS replay(rh,ord) USING (ord)
+    WHERE be.body #>> '{input,blockSize}' = '16' AND re.body #>> '{input,blockSize}' = '16'
+      AND ord*16 <= (be.body #>> '{input,items}')::int AND ord*16 <= (re.body #>> '{input,items}')::int
+      AND bh ->> 'sha256' IS NOT NULL AND rh ->> 'sha256' IS NOT NULL
+) legacy
+CROSS JOIN LATERAL (
     SELECT max(bn * bs) FILTER (WHERE bh = rh) AS confirmed_items,
            min(bn * bs) FILTER (WHERE bh <> rh) AS first_different_end
     FROM (SELECT (be.study #>> '{outbound,stride}')::int AS bs,
@@ -127,6 +164,18 @@ CROSS JOIN LATERAL (
     JOIN LATERAL jsonb_array_elements_text(re.study #> '{outbound,prefixes}')
         WITH ORDINALITY AS recovery(rh,rn) ON bn * bs = rn * rs
 ) bounds
+LEFT JOIN LATERAL (
+    SELECT c AS item FROM jsonb_array_elements(re.chosen -> 'candidates') c
+    WHERE c ->> 'accountId' = p.account
+    UNION ALL
+    SELECT c FROM (SELECT CASE WHEN re.attempt_count = 1 THEN re.study -> 'selection'
+                               ELSE re.study -> 'firstSelection' END AS detail) first_detail
+    CROSS JOIN LATERAL jsonb_array_elements(detail -> 'tail') c
+    WHERE detail ->> 'selectedHash' =
+          encode(sha256(convert_to(re.chosen ->> 'selectedAccountId','UTF8')),'hex')
+      AND c ->> 'accountHash' = encode(sha256(convert_to(p.account,'UTF8')),'hex')
+    LIMIT 1
+) initial ON true
 LEFT JOIN LATERAL (
     SELECT c AS item FROM jsonb_array_elements(re.selection -> 'candidates') c
     WHERE re.selection ->> 'selectedAccountId' = r.account AND c ->> 'accountId' = p.account

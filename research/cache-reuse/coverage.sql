@@ -25,6 +25,8 @@ WITH sample AS (
     WHERE r.started_at >= :'sample_from'::timestamptz
       AND r.started_at < :'sample_until'::timestamptz
       AND r.requested_model_id = :'model'
+      AND (r.request_observation_json #>> '{request,userAgent}') IS DISTINCT FROM 'cpr-cache-study/1.0'
+      AND NOT starts_with(coalesce(r.request_observation_json #>> '{request,userAgent}', ''), 'cpr-cache-study/2.0')
       AND r.provider_kind = 'openai' AND r.client_transport = 'websocket'
       AND r.request_kind IS DISTINCT FROM 'prewarm'
       AND r.outcome = 'succeeded' AND r.upstream_send_state = 'sent'
