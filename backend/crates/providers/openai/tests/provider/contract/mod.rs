@@ -7366,7 +7366,8 @@ async fn missing_affinity_continuation_should_require_client_replay_without_an_u
 
 #[tokio::test]
 async fn missing_affinity_full_request_should_preserve_client_turn_state() {
-    let trace = gateway_core::diagnostics::TraceContext::new("req_unknown_turn_state");
+    let trace = gateway_core::diagnostics::TraceContext::new("req_unknown_turn_state")
+        .with_cache_research();
     let input = json!((0..520).map(|index| json!({"role":"user", "content":format!("{index}:{}", "private-transcript".repeat(60))})).collect::<Vec<_>>());
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_unknown_turn_state").await;
@@ -7441,6 +7442,14 @@ async fn missing_affinity_full_request_should_preserve_client_turn_state() {
     let outbound = evidence("provider.request.outbound");
     assert_eq!(before["input"], outbound["input"]);
     assert_eq!(before["input"]["omittedItems"], 8);
+    let research = &snapshot["cacheResearchV1"];
+    assert_eq!(research["attemptIndex"], 1);
+    assert_eq!(research["input"], research["outbound"]);
+    assert_eq!(research["outbound"]["items"], 520);
+    assert_eq!(
+        research["outbound"]["prefixes"].as_array().unwrap().len(),
+        65
+    );
     assert_eq!(outbound["input"]["itemKinds"][0], "message");
     for field in ["instructions", "tools"] {
         assert_eq!(before["fields"][field], outbound["fields"][field]);

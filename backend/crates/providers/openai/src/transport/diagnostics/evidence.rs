@@ -43,6 +43,19 @@ pub(crate) fn record_request(
     .collect::<Map<_, _>>();
     let input = body.get("input");
     let items = input.and_then(Value::as_array);
+    let fingerprint = match items {
+        Some(items)
+            if trace.collects_cache_research()
+                && matches!(
+                    stage,
+                    "provider.request.input" | "provider.request.outbound"
+                )
+                && !body.contains_key("previous_response_id") =>
+        {
+            Some(trace.history_fingerprint(items, stage == "provider.request.outbound"))
+        }
+        _ => input.map(json_fingerprint),
+    };
     // 仅存白名单分类，未知类型不能把客户端提供的标识写入诊断
     let item_kinds = items
         .into_iter()
@@ -90,7 +103,7 @@ pub(crate) fn record_request(
         "correlation": correlation,
         "fields": fields,
         "input": {
-            "fingerprint": input.map(json_fingerprint),
+            "fingerprint": fingerprint,
             "items": items.map(Vec::len),
             "itemHashes": item_hashes,
             "itemKinds": item_kinds,

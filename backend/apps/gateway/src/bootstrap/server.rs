@@ -176,7 +176,23 @@ pub async fn run() -> Result<(), BootstrapError> {
         host.start_workers(plan, store.worker_leader_lease(), store.diagnostics())
     );
     host.report_startup_ready("Workers");
-    let served = host.serve(api.router(), core.shutdown_executions()).await;
+    let marker = host.runtime_data_dir().join("cache-research.enabled");
+    let served = tokio::select! {
+        result = host.serve(api.router(), core.shutdown_executions()) => result,
+        never = watch_cache_research(marker) => match never {},
+    };
+    gateway_core::diagnostics::TraceContext::set_cache_research_enabled(false);
     plugin_runtime.shutdown().await;
     Ok(served?)
+}
+
+// 缺失、符号链接或读取失败均关闭，轮询随服务退出一起取消
+async fn watch_cache_research(marker: std::path::PathBuf) -> std::convert::Infallible {
+    loop {
+        let enabled = tokio::fs::symlink_metadata(&marker)
+            .await
+            .is_ok_and(|m| m.is_file());
+        gateway_core::diagnostics::TraceContext::set_cache_research_enabled(enabled);
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
 }

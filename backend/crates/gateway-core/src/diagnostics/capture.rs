@@ -42,34 +42,59 @@ fn digest_hex(digest: &[u8]) -> String {
         .collect()
 }
 
+#[derive(Default)]
+struct FingerprintWriter {
+    digest: Sha256,
+    bytes: usize,
+}
+
+impl Write for FingerprintWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.digest.update(bytes);
+        self.bytes = self.bytes.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// 从已解析对象流式计算 JSON 指纹，不复制或保留序列化正文
 #[must_use]
 pub fn json_fingerprint<T: Serialize + ?Sized>(value: &T) -> Value {
-    struct FingerprintWriter {
-        digest: Sha256,
-        bytes: usize,
-    }
-
-    impl Write for FingerprintWriter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.digest.update(bytes);
-            self.bytes = self.bytes.saturating_add(bytes.len());
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut writer = FingerprintWriter {
-        digest: Sha256::new(),
-        bytes: 0,
-    };
+    let mut writer = FingerprintWriter::default();
     if serde_json::to_writer(&mut writer, value).is_err() {
         return json!({"omitted": true, "reason": "fingerprint_serialization_failed"});
     }
     json!({"bytes": writer.bytes, "sha256": digest_hex(&writer.digest.finalize())})
+}
+
+/// 复用整段指纹的序列化过程，最多保存 128 个对齐前缀
+pub(super) fn array_prefixes(items: &[Value]) -> Option<(Value, Value)> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let stride = items.len().div_ceil(128).max(8).next_power_of_two();
+    let mut writer = FingerprintWriter::default();
+    let mut checkpoints = Vec::with_capacity(items.len() / stride);
+    writer.write_all(b"[").ok()?;
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            writer.write_all(b",").ok()?;
+        }
+        serde_json::to_writer(&mut writer, item).ok()?;
+        if (index + 1).is_multiple_of(stride) {
+            // 补右括号后与同长度的独立 JSON 数组摘要完全一致
+            let digest = writer.digest.clone().chain_update(b"]").finalize();
+            checkpoints.push(STANDARD.encode(digest));
+        }
+    }
+    writer.write_all(b"]").ok()?;
+    let fingerprint =
+        json!({"bytes": writer.bytes, "sha256": digest_hex(&writer.digest.finalize())});
+    Some((
+        fingerprint,
+        json!({"items": items.len(), "stride": stride, "prefixes": checkpoints}),
+    ))
 }
 
 /// 仅保留有限协议骨架；任意 JSON（包括 headers 和 metadata）不能声明自己可信

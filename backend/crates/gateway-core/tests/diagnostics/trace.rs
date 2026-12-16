@@ -16,6 +16,78 @@ use tracing::{
 };
 
 #[test]
+fn history_checkpoints_preserve_json_bytes_at_stride_boundaries() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use gateway_core::diagnostics::json_fingerprint;
+    use sha2::{Digest, Sha256};
+    for n in [0, 7, 8, 511, 512, 513, 1024, 1025, 4097] {
+        let items = (0..n)
+            .map(|i| json!({"message":["测试\nprivate", i, null, true, {"x":3.5}]}))
+            .collect::<Vec<_>>();
+        let trace = TraceContext::new("history")
+            .with_cache_research()
+            .attempt(1);
+        assert_eq!(
+            trace.history_fingerprint(&items, true),
+            json_fingerprint(&items)
+        );
+        let snap = trace.snapshot().unwrap();
+        let data = &snap["cacheResearchV1"]["outbound"];
+        assert!(!snap.to_string().contains("private"));
+        let stride = data["stride"].as_u64().unwrap() as usize;
+        let checkpoints = data["prefixes"].as_array().unwrap();
+        assert!(stride.is_power_of_two() && checkpoints.len() <= 128);
+        assert_eq!(checkpoints.len(), n / stride);
+        for index in [1, checkpoints.len() / 2, checkpoints.len()] {
+            if index > 0 && index <= checkpoints.len() {
+                let array = serde_json::to_vec(&items[..index * stride]).unwrap();
+                assert_eq!(
+                    checkpoints[index - 1],
+                    STANDARD.encode(Sha256::digest(array))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn research_is_opt_in_and_does_not_merge_attempts_or_guess_the_sent_frame() {
+    let trace = TraceContext::new("retry");
+    let items = [json!("private")];
+    let _ = trace.history_fingerprint(&items, true);
+    assert!(trace.snapshot().unwrap().get("cacheResearchV1").is_none());
+    let trace = trace.with_cache_research();
+    let _ = trace.attempt(1).history_fingerprint(&items, false);
+    let _ = trace.attempt(2).history_fingerprint(&items, true);
+    let _ = trace.attempt(1).history_fingerprint(&items, false);
+    let _ = trace.attempt(2).history_fingerprint(&items, true);
+    let snap = trace.snapshot().unwrap();
+    let data = &snap["cacheResearchV1"];
+    assert_eq!(data["attemptIndex"], 2);
+    assert_eq!(data["outboundCount"], 2);
+    assert!(data["outbound"].is_null() && data["input"].is_null());
+}
+
+#[test]
+fn research_yields_to_existing_snapshot_evidence() {
+    let trace = TraceContext::new("pressure").with_cache_research();
+    for _ in 0..4 {
+        trace.record_evidence("test.evidence", json!("x".repeat(15_800)));
+    }
+    for _ in 0..16 {
+        trace.record("test.other", json!("y".repeat(3800)));
+    }
+    let before = trace.snapshot().unwrap();
+    let items = vec![json!("secret"); 1024];
+    let _ = trace.history_fingerprint(&items, false);
+    let _ = trace.history_fingerprint(&items, true);
+    let after = trace.snapshot().unwrap();
+    assert!(after["cacheResearchV1"].is_null());
+    assert_eq!(after["events"], before["events"]);
+    assert!(after.to_string().len() <= MAX_TRACE_SNAPSHOT_BYTES);
+}
+
+#[test]
 fn critical_evidence_survives_stream_pressure_and_preserves_stage_coverage() {
     let trace = TraceContext::new("req_evidence").attempt(2);
     trace.record(

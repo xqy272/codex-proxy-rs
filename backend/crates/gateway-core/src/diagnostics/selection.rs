@@ -25,6 +25,27 @@ impl TraceContext {
         let selected = selection.as_ref().map(|s| s.candidate());
         let selected_id = selected.map(|c| c.account.id());
         let smart = context.policy.strategy() == RotationStrategy::Smart;
+        if self.collects_cache_research() {
+            // 只补官方候选列表之外的尾部，账号用摘要与历史请求在库内比对
+            let tail = candidates.iter()
+                .filter(|c| Some(c.account.id()) != selected_id)
+                .skip(MAX_CANDIDATES - usize::from(selected.is_some()))
+                .take(16)
+                .map(|c| json!({
+                    "accountHash": super::body_fingerprint(c.account.id().as_str().as_bytes())["sha256"],
+                    "blocker": AccountSelector.scheduling_blocker(c, context).map(|b| format!("{b:?}")),
+                    "inFlight": c.signals.in_flight,
+                    "concurrencyLimit": context.concurrency_limit(c).get(),
+                    "quotaRemainingBasisPoints": c.signals.quota_remaining_rank,
+                    "smartScore": smart.then(|| smart_score(c, context)),
+                }))
+                .collect::<Vec<_>>();
+            self.research_selection(json!({
+                "selectedHash": selected_id.map(|id| super::body_fingerprint(id.as_str().as_bytes())["sha256"].take()),
+                "remaining": candidates.len().saturating_sub(MAX_CANDIDATES + tail.len()),
+                "tail": tail,
+            }));
+        }
         let observations = selected
             .into_iter()
             .chain(

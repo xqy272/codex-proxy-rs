@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -26,10 +27,13 @@ const MAX_EVIDENCE_EVENTS: usize = 64;
 const MAX_EVIDENCE_DATA_BYTES: usize = 16 * 1024;
 const MAX_EVIDENCE_BUFFER_BYTES: usize = MAX_TRACE_SNAPSHOT_BYTES / 2;
 
+static CACHE_RESEARCH: AtomicBool = AtomicBool::new(false);
+
 /// 显式传给异步任务的关联上下文；默认值禁用捕获，避免全局请求映射
 #[derive(Clone, Default)]
 pub struct TraceContext {
     state: Option<Arc<Mutex<TraceState>>>,
+    cache_research: bool,
     attempt_index: u32,
     exchange_id: Option<u64>,
 }
@@ -44,6 +48,8 @@ impl std::fmt::Debug for TraceContext {
 }
 
 struct TraceState {
+    // 独立暂存，只占用终态快照余量，不挤掉任何时间线事件
+    research: Option<Box<CacheResearch>>,
     request_id: String,
     turn_hash: Option<String>,
     started_at_ms: u128,
@@ -60,6 +66,16 @@ struct TraceState {
     stage_counts: BTreeMap<&'static str, u64>,
     stage_count_overflow: u64,
     events: VecDeque<TraceEvent>,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheResearch {
+    attempt_index: u32,
+    selection: Option<Value>,
+    input: Option<Value>,
+    outbound: Option<Value>,
+    outbound_count: u32,
 }
 
 #[derive(Serialize)]
@@ -81,6 +97,70 @@ struct TraceEvent {
 }
 
 impl TraceContext {
+    /// 组合根按本机标志更新，既有请求继续使用创建时的设置
+    pub fn set_cache_research_enabled(enabled: bool) {
+        CACHE_RESEARCH.store(enabled, Ordering::Relaxed);
+    }
+
+    pub(crate) fn cache_research_enabled() -> bool {
+        CACHE_RESEARCH.load(Ordering::Relaxed)
+    }
+
+    /// 仅对需要比较完整输入的请求启用附加摘要
+    #[must_use]
+    pub fn with_cache_research(mut self) -> Self {
+        self.cache_research = self.is_enabled();
+        self
+    }
+
+    #[must_use]
+    pub const fn collects_cache_research(&self) -> bool {
+        self.cache_research
+    }
+
+    fn update_research(&self, update: impl FnOnce(&mut CacheResearch)) {
+        let Some(state) = self.state.as_ref().filter(|_| self.cache_research) else {
+            return;
+        };
+        let mut state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let research = state.research.get_or_insert_with(Box::default);
+        if self.attempt_index > research.attempt_index {
+            **research = CacheResearch {
+                attempt_index: self.attempt_index,
+                ..Default::default()
+            };
+        }
+        if self.attempt_index == research.attempt_index {
+            update(research);
+        }
+    }
+
+    pub(super) fn research_selection(&self, selection: Value) {
+        self.update_research(|r| r.selection = Some(selection));
+    }
+
+    /// 计算原有输入指纹，并按需保留有界前缀摘要，多个出站帧时不猜测发送结果
+    #[must_use]
+    pub fn history_fingerprint(&self, items: &[Value], outbound: bool) -> Value {
+        if !self.cache_research {
+            return super::json_fingerprint(items);
+        }
+        let Some((fingerprint, summary)) = super::capture::array_prefixes(items) else {
+            return super::json_fingerprint(items);
+        };
+        self.update_research(|r| {
+            if outbound {
+                r.outbound_count = r.outbound_count.saturating_add(1);
+                r.outbound = (r.outbound_count == 1).then_some(summary);
+            } else {
+                r.input = Some(summary);
+            }
+        });
+        fingerprint
+    }
+
     /// 是否已启用请求诊断，供调用方避免构造不会保存的事实
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
@@ -97,6 +177,7 @@ impl TraceContext {
     pub(crate) fn for_turn(request_id: &str, turn_hash: Option<String>) -> Self {
         Self {
             state: Some(Arc::new(Mutex::new(TraceState {
+                research: None,
                 request_id: bounded(request_id, 128),
                 turn_hash,
                 started_at_ms: SystemTime::now()
@@ -124,6 +205,7 @@ impl TraceContext {
     #[must_use]
     pub fn attempt(&self, attempt_index: u32) -> Self {
         Self {
+            cache_research: self.cache_research,
             state: self.state.clone(),
             attempt_index,
             exchange_id: None,
@@ -297,8 +379,20 @@ impl TraceContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            let snapshot = state.snapshot();
-            if snapshot.to_string().len() <= MAX_TRACE_SNAPSHOT_BYTES {
+            let mut snapshot = state.snapshot();
+            let size = snapshot.to_string().len();
+            if size <= MAX_TRACE_SNAPSHOT_BYTES {
+                if let Some(research) = &state.research {
+                    let key = "cacheResearchV1";
+                    let extra = json!(research);
+                    // 逗号、键的双引号和冒号共四字节，保留官方快照硬限制
+                    let available = MAX_TRACE_SNAPSHOT_BYTES - size;
+                    if key.len() + 4 + extra.to_string().len() <= available {
+                        snapshot[key] = extra;
+                    } else if key.len() + 4 + 4 <= available {
+                        snapshot[key] = Value::Null;
+                    }
+                }
                 return Some(snapshot);
             }
             // 完整编码还包含计数与外层字段，超限时先淘汰普通事件并保留丢弃计数

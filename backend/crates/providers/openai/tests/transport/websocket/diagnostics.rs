@@ -1,7 +1,73 @@
-//! 验证 WebSocket 异常断开诊断保留事实并脱敏正文
+//! 验证 WebSocket 出站历史和异常断开诊断保留事实并脱敏正文
 
 use super::*;
 use gateway_core::diagnostics::TraceContext;
+
+#[tokio::test]
+async fn research_preserves_full_websocket_payload_and_detects_changes_after_item_512() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = accept_codex_test_websocket(socket).await;
+        let mut sent = Vec::new();
+        for i in 0..3 {
+            let frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let body = serde_json::from_str::<Value>(&frame).unwrap();
+            assert!(body.get("previous_response_id").is_none());
+            sent.push(body["input"].clone());
+            let completed = json!({"type":"response.completed","response":{"id":format!("resp_{i}"),"output":[]}});
+            ws.send(Message::Text(completed.to_string().into()))
+                .await
+                .unwrap();
+        }
+        sent
+    });
+    let backend = CodexBackendClient::new(
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        format!("http://{addr}"),
+        test_wire_profile(),
+    )
+    .with_websocket_pool(Arc::new(CodexWebSocketPool::default()));
+    let mut input = vec![json!({"role":"user","content":"private-history"}); 1151];
+    let mut summaries = Vec::new();
+    for i in 0..3 {
+        if i == 2 {
+            input[576]["content"] = json!("private-change");
+        }
+        let trace = TraceContext::new("full_ws").attempt(1);
+        let trace = if i == 0 {
+            trace
+        } else {
+            trace.with_cache_research()
+        };
+        let mut request = codex_request("model", "instructions", input.clone());
+        request.local_conversation_id = Some("session".into());
+        request.downstream_websocket_connection_id = Some("downstream".into());
+        request.client_api_key_id = Some("key".into());
+        request.use_websocket = true;
+        timeout(
+            Duration::from_secs(10),
+            backend.create_response(
+                &request,
+                request_context("full_ws", Some("acct")).with_trace(&trace),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let snapshot = trace.snapshot().unwrap();
+        assert!(!snapshot.to_string().contains("private-history"));
+        summaries.push(snapshot["cacheResearchV1"]["outbound"].clone());
+    }
+    let sent = server.await.unwrap();
+    assert_eq!(sent[0], sent[1]);
+    assert_eq!(sent[2], json!(input));
+    assert!(summaries[0].is_null());
+    assert_eq!(summaries[1]["stride"], 16);
+    assert_eq!(summaries[1]["prefixes"][35], summaries[2]["prefixes"][35]);
+    assert_ne!(summaries[1]["prefixes"][36], summaries[2]["prefixes"][36]);
+}
 
 #[tokio::test]
 async fn closed_connection_handoff_rejects_payload_as_not_sent() {
@@ -164,7 +230,7 @@ async fn diagnostics_preserve_abrupt_disconnect_facts_without_response_content()
             }
             // 直接丢弃传输连接，不执行 WebSocket 关闭握手
         });
-        let trace = TraceContext::new("req_abrupt_disconnect");
+        let trace = TraceContext::new("req_abrupt_disconnect").with_cache_research();
         let attempt = trace.attempt(1);
         let mut request = codex_request("gpt-5.5", "private-request-body", Vec::new());
         request.set_previous_response_id(Some("resp_previous".to_owned()));
@@ -206,6 +272,7 @@ async fn diagnostics_preserve_abrupt_disconnect_facts_without_response_content()
         assert!(failed, "an abrupt disconnect must fail the exchange");
         server.await.unwrap();
         let snapshot = trace.snapshot().unwrap();
+        assert!(snapshot.get("cacheResearchV1").is_none());
         let events = snapshot["events"].as_array().unwrap();
         let connection = events
             .iter()

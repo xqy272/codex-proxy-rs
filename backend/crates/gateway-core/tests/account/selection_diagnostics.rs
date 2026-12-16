@@ -7,6 +7,35 @@ use serde_json::json;
 use super::{candidate, candidate_with_concurrency, context};
 
 #[test]
+fn research_accounts_include_omitted_candidates_without_changing_selection_trace() {
+    let candidates = (0..30)
+        .map(|i| candidate(&format!("acct_{i}"), 0, None))
+        .collect::<Vec<_>>();
+    let context = context(RotationStrategy::Smart);
+    let selection = AccountSelector.select(&candidates, &context);
+    let trace = TraceContext::new("many").with_cache_research().attempt(1);
+    trace.account_selection(&candidates, &context, selection.as_ref());
+    let snap = trace.snapshot().unwrap();
+    let original = &snap["events"][0]["data"];
+    let extra = &snap["cacheResearchV1"]["selection"];
+    assert_eq!(original["candidates"].as_array().unwrap().len(), 6);
+    assert_eq!(extra["remaining"], 8);
+    assert_eq!(extra["tail"].as_array().unwrap().len(), 16);
+    assert!(!extra.to_string().contains("acct_"));
+    for item in original["candidates"].as_array().unwrap() {
+        let id = item["accountId"].as_str().unwrap();
+        let hash = gateway_core::diagnostics::body_fingerprint(id.as_bytes());
+        assert!(
+            extra["tail"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["accountHash"] != hash["sha256"])
+        );
+    }
+}
+
+#[test]
 fn selection_trace_should_distinguish_load_quota_and_affinity() {
     let mut candidates = [
         candidate_with_concurrency("acct_74", 1, 10),
