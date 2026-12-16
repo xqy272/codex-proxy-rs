@@ -743,6 +743,8 @@ Provider schema 以明文 JSON 保存于 PostgreSQL。Redis 只保存可重建�
 
 附加摘要随原有请求诊断保存并沿用其清理周期。停采不会清除已有数据。无需开启报文转储。启用前核对存储、备份空间和请求延迟，按[研究查询](../research/cache-reuse/README.md)检查采集覆盖，异常时先关闭标记。仅在受控环境分析摘要与调度数据。
 
+第二版另有[一次性实验计划](../research/cache-reuse/trials.md)，默认关闭。仅启用诊断不会授权实验。升级、回退和恢复数据前移走 `cache-trials.enabled`、`cache-trials.pending` 与 `cache-trials.claimed`，防止恢复未兑换的许可。仅运行研究构建时才可发起实验，旧程序会按普通流量处理对应请求。
+
 #### 请求转储与 OAuth 恢复记录
 
 报文开关为 `host.logging.request_dump`，默认关闭；开启时原始报文按块写入独立文件，

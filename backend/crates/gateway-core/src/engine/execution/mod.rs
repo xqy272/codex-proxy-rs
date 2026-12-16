@@ -1,6 +1,8 @@
 //! 数据面执行入口与请求、作用域、会话的单一所有权
 
 mod admission;
+mod cache_trials;
+pub use cache_trials::CacheTrials;
 mod contract;
 mod delivery;
 mod drain;

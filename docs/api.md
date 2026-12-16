@@ -556,6 +556,8 @@ Codex 的 review 等子代理请求仍使用 `/v1/responses`，并通过 `x-open
 
 #### 请求头与身份
 
+缓存研究 Fork 保留以 `cpr-cache-study/2.0` 开头的 User-Agent。仅完整 `/v1/responses` 实验请求使用 `cpr-cache-study/2.0 <nonce>`，其中 nonce 是[本机预授权计划](../research/cache-reuse/trials.md)中的一次性编号。WS 每个编号新建连接。实验请求仍需正常认证，不接受客户端指定账号 ID。编号、Key、模型、传输不匹配或请求原生续写时拒绝执行。普通客户端不要使用这个前缀。
+
 Responses 不透传下游的逐跳头、反代元数据（如 `cf-*`、`x-forwarded-*`、`forwarded`、`via`、
 `cdn-loop`）以及 `Accept-Encoding` / `Content-Encoding`。链路元数据和编解码能力
 由各段传输层独立管理；其余业务扩展头继续透传，不使用固定业务头白名单。

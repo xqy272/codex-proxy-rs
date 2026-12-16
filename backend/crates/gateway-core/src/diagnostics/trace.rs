@@ -72,6 +72,8 @@ struct TraceState {
 #[serde(rename_all = "camelCase")]
 struct CacheResearch {
     attempt_index: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_selection: Option<Value>,
     selection: Option<Value>,
     input: Option<Value>,
     outbound: Option<Value>,
@@ -127,8 +129,14 @@ impl TraceContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let research = state.research.get_or_insert_with(Box::default);
         if self.attempt_index > research.attempt_index {
+            let first_selection = if research.attempt_index == 1 {
+                research.selection.take()
+            } else {
+                research.first_selection.take()
+            };
             **research = CacheResearch {
                 attempt_index: self.attempt_index,
+                first_selection,
                 ..Default::default()
             };
         }
@@ -384,9 +392,15 @@ impl TraceContext {
             if size <= MAX_TRACE_SNAPSHOT_BYTES {
                 if let Some(research) = &state.research {
                     let key = "cacheResearchV1";
-                    let extra = json!(research);
+                    let mut extra = json!(research);
                     // 逗号、键的双引号和冒号共四字节，保留官方快照硬限制
                     let available = MAX_TRACE_SNAPSHOT_BYTES - size;
+                    if research.first_selection.is_some()
+                        && key.len() + 4 + extra.to_string().len() > available
+                        && let Some(fields) = extra.as_object_mut()
+                    {
+                        fields.remove("firstSelection");
+                    }
                     if key.len() + 4 + extra.to_string().len() <= available {
                         snapshot[key] = extra;
                     } else if key.len() + 4 + 4 <= available {

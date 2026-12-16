@@ -78,6 +78,7 @@ use std::{
 };
 
 pub struct DefaultExecutionService {
+    cache_trials: super::CacheTrials,
     snapshots: RuntimeSnapshotHandle,
     /// probe 自身走 transient store，探测失败仍写入持久 store 的 ops_events
     observations: Arc<dyn ExecutionStore>,
@@ -102,6 +103,11 @@ pub struct DefaultExecutionService {
 
 impl DefaultExecutionService {
     #[must_use]
+    pub fn cache_trials(&self) -> &super::CacheTrials {
+        &self.cache_trials
+    }
+
+    #[must_use]
     pub fn new(
         snapshots: RuntimeSnapshotHandle,
         execution: Arc<dyn ExecutionStore>,
@@ -114,6 +120,7 @@ impl DefaultExecutionService {
         Self {
             snapshots,
             observations: execution,
+            cache_trials: super::CacheTrials::default(),
             diagnostics,
             providers,
             admissions,
@@ -381,14 +388,29 @@ impl DefaultExecutionService {
             execution_effects,
             execution_effects_baseline,
         } = prepared;
+        let required_account =
+            self.cache_trials
+                .claim(client.policy.key_id(), target.public_model(), &metadata)?;
+        let (account_scope, required_provider) = if let Some(account) = &required_account {
+            let (scope, provider) = restrict_model_execution_scope(
+                client.policy.account_scope(),
+                None,
+                Some(account),
+                None,
+            )?;
+            let restricted = scope.restricted_to(&Default::default(), &[account.clone()].into());
+            (Arc::new(restricted), provider)
+        } else {
+            (Arc::clone(client.policy.account_scope()), None)
+        };
         let authorization = AuthorizedExecution {
             response_control: Some(response_control),
-            account_scope: Arc::clone(client.policy.account_scope()),
+            account_scope,
             deadline_at,
             cancellation,
             extension_scope,
-            required_provider: None,
-            required_account: None,
+            required_provider,
+            required_account,
             nested: None,
             bound: None,
             graph: client

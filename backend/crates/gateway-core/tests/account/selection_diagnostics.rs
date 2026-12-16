@@ -21,6 +21,8 @@ fn research_accounts_include_omitted_candidates_without_changing_selection_trace
     assert_eq!(original["candidates"].as_array().unwrap().len(), 6);
     assert_eq!(extra["remaining"], 8);
     assert_eq!(extra["tail"].as_array().unwrap().len(), 16);
+    assert_eq!(extra["candidateCount"], 30);
+    assert!(extra["tail"][0]["weight"].is_number());
     assert!(!extra.to_string().contains("acct_"));
     for item in original["candidates"].as_array().unwrap() {
         let id = item["accountId"].as_str().unwrap();
@@ -33,6 +35,15 @@ fn research_accounts_include_omitted_candidates_without_changing_selection_trace
                 .all(|e| e["accountHash"] != hash["sha256"])
         );
     }
+    for index in [2, 3] {
+        trace
+            .attempt(index)
+            .account_selection(&candidates[..1], &context, None);
+    }
+    let retry = trace.snapshot().unwrap();
+    assert_eq!(retry["cacheResearchV1"]["firstSelection"], *extra);
+    assert_eq!(retry["cacheResearchV1"]["selection"]["candidateCount"], 1);
+    assert_eq!(retry["cacheResearchV1"]["attemptIndex"], 3);
 }
 
 #[test]

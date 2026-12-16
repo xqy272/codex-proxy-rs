@@ -1,5 +1,6 @@
 //! 执行服务的准入、预算、请求记录与终结行为测试
 
+mod cache_trials;
 mod identity;
 mod outbound;
 use gateway_core::engine::extensions::{ExecutionExtensionIndex, ExecutionExtensionPlans};

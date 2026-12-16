@@ -269,6 +269,11 @@ impl CoreBundle {
         self.execution.clone()
     }
 
+    #[must_use]
+    pub fn cache_trials(&self) -> &engine::execution::CacheTrials {
+        self.execution.cache_trials()
+    }
+
     /// 由组合根在停止监听后、取消写入 Worker 前调用
     pub async fn shutdown_executions(&self) {
         self.execution.shutdown_executions().await;

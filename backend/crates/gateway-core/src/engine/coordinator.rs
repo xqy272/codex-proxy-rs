@@ -291,7 +291,13 @@ where
             })?;
         let trace =
             TraceContext::for_turn(request_id.as_str(), request.continuation.turn_hash.clone());
-        let trace = if client_transport == super::execution::ClientTransport::WebSocket
+        let trace = if (client_transport == super::execution::ClientTransport::WebSocket
+            || matches!(&account_selection, AccountSelection::Scheduled(Some(_)))
+                && matches!(
+                    client_transport,
+                    super::execution::ClientTransport::HttpJson
+                        | super::execution::ClientTransport::HttpSse
+                ))
             && !request.continuation.requested
             && TraceContext::cache_research_enabled()
         {

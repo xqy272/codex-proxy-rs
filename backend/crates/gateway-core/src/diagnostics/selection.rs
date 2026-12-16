@@ -33,6 +33,7 @@ impl TraceContext {
                 .take(16)
                 .map(|c| json!({
                     "accountHash": super::body_fingerprint(c.account.id().as_str().as_bytes())["sha256"],
+                    "weight": c.account.weight().get(),
                     "blocker": AccountSelector.scheduling_blocker(c, context).map(|b| format!("{b:?}")),
                     "inFlight": c.signals.in_flight,
                     "concurrencyLimit": context.concurrency_limit(c).get(),
@@ -41,6 +42,8 @@ impl TraceContext {
                 }))
                 .collect::<Vec<_>>();
             self.research_selection(json!({
+                "candidateCount": candidates.len(),
+                "selectedWeight": selected.map(|c| c.account.weight().get()),
                 "selectedHash": selected_id.map(|id| super::body_fingerprint(id.as_str().as_bytes())["sha256"].take()),
                 "remaining": candidates.len().saturating_sub(MAX_CANDIDATES + tail.len()),
                 "tail": tail,

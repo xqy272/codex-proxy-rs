@@ -179,7 +179,7 @@ pub async fn run() -> Result<(), BootstrapError> {
     let marker = host.runtime_data_dir().join("cache-research.enabled");
     let served = tokio::select! {
         result = host.serve(api.router(), core.shutdown_executions()) => result,
-        never = watch_cache_research(marker) => match never {},
+        never = watch_cache_research(marker, core.cache_trials()) => match never {},
     };
     gateway_core::diagnostics::TraceContext::set_cache_research_enabled(false);
     plugin_runtime.shutdown().await;
@@ -187,12 +187,38 @@ pub async fn run() -> Result<(), BootstrapError> {
 }
 
 // 缺失、符号链接或读取失败均关闭，轮询随服务退出一起取消
-async fn watch_cache_research(marker: std::path::PathBuf) -> std::convert::Infallible {
+async fn watch_cache_research(
+    marker: std::path::PathBuf,
+    trials: &gateway_core::engine::execution::CacheTrials,
+) -> std::convert::Infallible {
+    let switch = marker.with_file_name("cache-trials.enabled");
+    let pending = marker.with_file_name("cache-trials.pending");
+    let claimed = marker.with_file_name("cache-trials.claimed");
     loop {
         let enabled = tokio::fs::symlink_metadata(&marker)
             .await
             .is_ok_and(|m| m.is_file());
         gateway_core::diagnostics::TraceContext::set_cache_research_enabled(enabled);
+        if !enabled
+            || !tokio::fs::symlink_metadata(&switch)
+                .await
+                .is_ok_and(|m| m.is_file())
+        {
+            trials.replace(None);
+        } else if tokio::fs::symlink_metadata(&pending).await.is_ok() {
+            // 先移走一次性计划，再加载到本进程，崩溃或重启不得重复兑换
+            trials.replace(None);
+            if tokio::fs::rename(&pending, &claimed).await.is_ok() {
+                if tokio::fs::symlink_metadata(&claimed)
+                    .await
+                    .is_ok_and(|m| m.is_file() && m.len() <= 16384)
+                    && let Ok(bytes) = tokio::fs::read(&claimed).await
+                {
+                    trials.replace(Some(&bytes));
+                }
+                let _ = tokio::fs::remove_file(&claimed).await;
+            }
+        }
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
 }
