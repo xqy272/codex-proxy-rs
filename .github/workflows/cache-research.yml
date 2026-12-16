@@ -1,0 +1,117 @@
+name: Cache research candidate
+
+on:
+  push:
+    branches: [codex/cache-reuse-baseline]
+    paths:
+      - 'backend/**'
+      - 'frontend/**'
+      - 'deploy/**'
+      - '.github/workflows/cache-research.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache-research-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    if: github.repository == 'xqy272/codex-proxy-rs'
+    uses: ./.github/workflows/_quality.yml
+    with:
+      ref: ${{ github.sha }}
+      run_frontend: false
+
+  linux:
+    if: github.repository == 'xqy272/codex-proxy-rs'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Read pinned tools and identify the source build
+        id: tools
+        run: |
+          ruby .github/scripts/toolchains.rb >> "$GITHUB_OUTPUT"
+          base=$(ruby -ryaml -e 'puts YAML.load_file("release/version.yaml").fetch("version")')
+          echo "CPR_VERSION=$base+cache.${GITHUB_SHA:0:12}" >> "$GITHUB_ENV"
+          echo "CPR_BUILD_TIME=$(date -u +%FT%TZ)" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/build-binary
+        with:
+          rust: ${{ steps.tools.outputs.rust }}
+          rust-image: ${{ steps.tools.outputs.rust_image }}
+          target: x86_64-unknown-linux-gnu
+          platform: linux-amd64
+        env:
+          CPR_GIT_SHA: ${{ github.sha }}
+          CPR_BUILD_TYPE: source
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: codex-proxy-rs-linux-amd64
+          path: dist/binaries/linux-amd64/
+          if-no-files-found: error
+          retention-days: 7
+
+  web:
+    if: github.repository == 'xqy272/codex-proxy-rs'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-frontend
+        with:
+          upload-artifact: 'true'
+
+  package:
+    needs: [quality, linux, web]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: codex-proxy-rs-linux-amd64
+          path: dist/binaries/codex-proxy-rs-linux-amd64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: frontend-dist
+          path: dist/frontend
+      - name: Assemble and verify the Linux archive
+        env:
+          REGISTRY: ghcr.io
+          IMAGE_NAME: zyycn/codex-proxy-rs
+        run: |
+          set -euo pipefail
+          base=$(ruby -ryaml -e 'puts YAML.load_file("release/version.yaml").fetch("version")')
+          export VERSION="$base+cache.${GITHUB_SHA:0:12}"
+          export DOCKER_VERSION="$base"
+          ruby -r './.github/scripts/package-release.rb' -e '
+            platform = ReleaseMetadata.platforms.find { |p| p["target"] == "x86_64-unknown-linux-gnu" }
+            ENV["PLATFORM_MATRIX"] = JSON.generate("include" => [platform])
+            ReleaseMetadata.seal_manifest("version" => ENV.fetch("VERSION"), "git_sha" => ENV.fetch("GITHUB_SHA"))
+            ReleasePackage.archives'
+          cd dist/release
+          sha256sum -c checksums.txt
+          tar -xzf "codex-proxy-rs_${VERSION}_linux_amd64.tar.gz"
+          test "$(codex-proxy-rs/codex-proxy-rs --version)" = "$VERSION"
+          test -s codex-proxy-rs/web/dist/index.html
+          test -s codex-proxy-rs/plugins/official/plugin-release-manifest.json
+          mkdir ../candidate
+          cp ./*.tar.gz ../candidate/
+          grep '\.tar\.gz$' checksums.txt > ../candidate/checksums.txt
+          cd ../candidate
+          sha256sum -c checksums.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cache-research-linux-amd64
+          path: dist/candidate/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
