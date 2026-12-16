@@ -992,10 +992,12 @@ fn external_module_declarations(path: &Path) -> BTreeMap<String, usize> {
 }
 
 pub(super) fn backend_root() -> PathBuf {
+    // 和 Cargo metadata 保持同一种路径表示，避免 Windows 规范化引入扩展路径前缀
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
+        .ancestors()
+        .nth(2)
         .expect("backend workspace root")
+        .to_path_buf()
 }
 
 fn cargo_metadata_json() -> &'static serde_json::Value {
